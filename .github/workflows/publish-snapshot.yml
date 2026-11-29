@@ -1,7 +1,9 @@
-name: Publish Snapshot to Github Packages
+name: Publish Snapshot to CodeArtifact
 on:
+  # Only "published": creating a non-draft release also fires "created", and two runs would race to
+  # publish the same immutable version to CodeArtifact.
   release:
-    types: [created, published, edited]
+    types: [published]
   workflow_dispatch:
     inputs:
       repo:
@@ -11,13 +13,17 @@ on:
       ref:
         description: 'The branch name'
         required: true
+concurrency:
+  group: publish-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     if: github.repository == 'grepr/flink-ml'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,20 +42,34 @@ jobs:
           restore-keys: |
             snapshot-maven-
 
+      # ENGT-7530: artifacts go to Grepr's CodeArtifact (grepr-forks), not GitHub Packages, which billed
+      # every download to grepr-server's in-region CI runners.
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::381491835868:role/grepr-codeartifact-forks-publisher
+          aws-region: us-east-1
+
+      - name: Get a CodeArtifact token
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="$(aws codeartifact get-authorization-token --domain grepr --domain-owner 381491835868 \
+            --query authorizationToken --output text)"
+          echo "::add-mask::$token"
+          echo "CODEARTIFACT_AUTH_TOKEN=$token" >> "$GITHUB_ENV"
+
       - name: Publish snapshot
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(git rev-parse --short HEAD)
 
           tmp_settings="tmp-settings.xml"
           echo "<settings><servers><server>" > $tmp_settings
-          echo "<id>github</id><username>${GITHUB_ACTOR}</username>" >> $tmp_settings
-          echo "<password>${GITHUB_TOKEN}</password>" >> $tmp_settings
+          echo "<id>codeartifact</id><username>aws</username>" >> $tmp_settings
+          echo "<password>${CODEARTIFACT_AUTH_TOKEN}</password>" >> $tmp_settings
           echo "</server></servers></settings>" >> $tmp_settings
 
           MAVEN_OPTS="-B -DskipTests -Dspotless.check.skip=true -Drat.skip=true -Dcheckstyle.skip=true"
-          DEPLOY_OPTS="$MAVEN_OPTS --settings $tmp_settings -DaltDeploymentRepository=github::default::https://maven.pkg.github.com/grepr/flink-ml"
+          DEPLOY_OPTS="$MAVEN_OPTS --settings $tmp_settings -Daether.connector.basic.parallelPut=false -DretryFailedDeploymentCount=3 -DaltDeploymentRepository=codeartifact::default::https://grepr-381491835868.d.codeartifact.us-east-1.amazonaws.com/maven/grepr-forks/"
 
           # Set version on all modules (versions:set finds aggregator root and updates everything)
           mvn $MAVEN_OPTS -N versions:set -DnewVersion=2.4-grepr-${VERSION} -DgenerateBackupPoms=false
